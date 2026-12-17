@@ -1,0 +1,13 @@
+site_name: app-test-16-dic-9-27pm
+site_description: "test 16 diciembre 9:27pm"
+repo_url: https://github.com/unir-idp-tfm/svc-app-test-16-dic-9-27pm
+edit_uri: edit/main/docs/
+
+nav:
+  - Inicio: index.md
+  - Desarrollo: desarrollo.md
+  - Despliegue: despliegue.md
+  - Observabilidad: observabilidad.md
+
+plugins:
+  - techdocs-core

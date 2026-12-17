@@ -1,0 +1,257 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SERVICE_NAME: app-test-16-dic-9-27pm
+  IMAGE: ghcr.io/unir-idp-tfm/svc-app-test-16-dic-9-27pm
+  GITOPS_OWNER: unir-idp-tfm
+  GITOPS_REPO: idp-gitops
+  GITOPS_PATH: apps/app-test-16-dic-9-27pm
+  # TechDocs: catalog entity (<namespace>/<kind>/<name>) and pinned tool versions
+  ENTITY: default/Component/app-test-16-dic-9-27pm
+  TECHDOCS_CLI: '@techdocs/cli@1.13.0'
+  TECHDOCS_CORE: 'mkdocs-techdocs-core==1.7.1'
+
+jobs:
+  build:
+    name: Lint, tipos y build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+  docs:
+    name: Documentación (TechDocs)
+    # Independent of image/deploy: a docs problem never blocks a deployment.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # only used when an OIDC role is configured
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - run: pip install "$TECHDOCS_CORE"
+
+      - name: Generar
+        run: npx --yes "$TECHDOCS_CLI" generate --no-docker --source-dir . --output-dir ./site
+
+      - name: Comprobar la configuración de publicación
+        id: cfg
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          BUCKET: ${{ vars.TECHDOCS_S3_BUCKET }}
+          ROLE: ${{ vars.TECHDOCS_AWS_ROLE_ARN }}
+          HAS_KEYS: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+        run: |
+          if [ -z "$BUCKET" ]; then
+            echo "::warning::La variable de organización TECHDOCS_S3_BUCKET no llega a este repositorio: la documentación se genera pero no se publica. En el plan Free solo llega a los repositorios públicos."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$ROLE" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "auth=oidc" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_KEYS" = "true" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "auth=keys" >> "$GITHUB_OUTPUT"
+          else
+            # The bucket is an organization variable, but the AWS_* organization secrets
+            # expire every lab session and are loaded by a script: warn, do not fail the CI.
+            echo "::warning::Faltan los secretos de organización AWS_*: la documentación se genera pero no se publica. Ejecuta idp-portal/scripts/techdocs-credentials.sh y repite este trabajo."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Preferred: temporary credentials through GitHub OIDC.
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.cfg.outputs.auth == 'oidc'
+        with:
+          role-to-assume: ${{ vars.TECHDOCS_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      # Fallback for AWS Academy (no IAM roles): lab session credentials as org secrets.
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: steps.cfg.outputs.auth == 'keys'
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Publicar
+        if: steps.cfg.outputs.publish == 'true'
+        env:
+          BUCKET: ${{ vars.TECHDOCS_S3_BUCKET }}
+        run: |
+          npx --yes "$TECHDOCS_CLI" publish \
+            --publisher-type awsS3 \
+            --storage-name "$BUCKET" \
+            --entity "$ENTITY" \
+            --directory ./site
+
+  image:
+    name: Imagen en GHCR
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: vars
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: APP_VERSION=${{ steps.vars.outputs.tag }}
+          # Immutable tag derived from the commit. Never `latest`: it breaks the
+          # traceability between a running pod and the commit that produced it.
+          tags: ${{ env.IMAGE }}:${{ steps.vars.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The cluster pulls images without credentials (ADR-13), but GHCR creates the package
+      # of a private repository as private and GitHub has no API to change it. Pull the
+      # manifest anonymously and warn if it is not public. It never fails the job: the image
+      # is published either way, and Argo CD starts the pod as soon as it becomes public.
+      - name: Comprobar que la imagen es pública
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          repo="${IMAGE#ghcr.io/}"
+          package="${repo##*/}"
+          status=000
+          for attempt in 1 2 3; do
+            token="$(curl -fsS "https://ghcr.io/token?scope=repository:${repo}:pull" 2>/dev/null | jq -r '.token // empty' || true)"
+            status="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/${repo}/manifests/${TAG}" || true)"
+            case "$status" in
+              200 | 401 | 403) break ;;
+            esac
+            sleep 5
+          done
+          settings="https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${package}/settings"
+          case "$status" in
+            200)
+              echo "La imagen ${IMAGE}:${TAG} es pública: el clúster la puede descargar."
+              ;;
+            401 | 403)
+              echo "::warning title=Imagen privada en GHCR::Haz pública la imagen ${package} antes de fusionar la PR de alta en idp-gitops: el clúster descarga sin credenciales y el pod quedaría en ImagePullBackOff. ${settings} → Danger Zone → Change visibility → Public."
+              {
+                echo "### ⚠️ La imagen \`${package}\` es privada"
+                echo
+                echo "El clúster descarga las imágenes sin credenciales (ADR-13). Hazla pública antes de fusionar la PR de alta en \`idp-gitops\`:"
+                echo "[Package settings](${settings}) → **Danger Zone** → **Change visibility** → **Public**."
+              } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            *)
+              echo "::warning title=Visibilidad de la imagen sin comprobar::GHCR respondió HTTP ${status} al descargar ${IMAGE}:${TAG} sin credenciales. Comprueba que la imagen es pública: ${settings}"
+              ;;
+          esac
+
+  # Pull model: CI never talks to the cluster. It only records the new tag in
+  # idp-gitops; Argo CD, inside the cluster, detects the commit and syncs it.
+  deploy:
+    name: Actualizar GitOps
+    needs: image
+    runs-on: ubuntu-latest
+    concurrency:
+      group: gitops-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      # The portal writes GITOPS_APP_ID and GITOPS_APP_PRIVATE_KEY into this repository
+      # when it creates it. Without them the image is published but not deployed.
+      GITOPS_APP_CONFIGURED: ${{ vars.GITOPS_APP_ID != '' }}
+    steps:
+      - name: Comprobar las credenciales de GitOps
+        if: env.GITOPS_APP_CONFIGURED != 'true'
+        run: echo "::warning::La variable GITOPS_APP_ID no existe en el repositorio. La imagen se ha publicado, pero no se ha actualizado idp-gitops."
+
+      # Short-lived (1 h) installation token of the unir-idp-tfm-gitops GitHub App,
+      # scoped to idp-gitops only. GITHUB_TOKEN cannot write to another repository.
+      - id: app-token
+        if: env.GITOPS_APP_CONFIGURED == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          owner: ${{ env.GITOPS_OWNER }}
+          repositories: ${{ env.GITOPS_REPO }}
+
+      - uses: actions/checkout@v4
+        if: env.GITOPS_APP_CONFIGURED == 'true'
+        with:
+          repository: ${{ env.GITOPS_OWNER }}/${{ env.GITOPS_REPO }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: gitops
+
+      - name: Fijar la nueva etiqueta de imagen
+        if: env.GITOPS_APP_CONFIGURED == 'true'
+        working-directory: gitops
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+          BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+        run: |
+          file="$GITOPS_PATH/kustomization.yaml"
+          if [ ! -f "$file" ]; then
+            echo "::warning::$file no existe todavía en $GITOPS_REPO (¿está pendiente la PR de alta?). Se omite el despliegue."
+            exit 0
+          fi
+          yq -i '(.images[] | select(.name == strenv(IMAGE))).newTag = strenv(TAG)' "$file"
+          if git diff --quiet; then
+            echo "La etiqueta $TAG ya estaba desplegada."
+            exit 0
+          fi
+          git config user.name "$BOT"
+          git config user.email "$BOT@users.noreply.github.com"
+          git commit -am "chore($SERVICE_NAME): deploy $TAG" \
+            -m "Source: $GITHUB_REPOSITORY@$GITHUB_SHA" \
+            -m "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          for i in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep $((i * 5))
+          done
+          exit 1
+
